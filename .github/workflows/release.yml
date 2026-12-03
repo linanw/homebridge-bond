@@ -76,6 +76,7 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: pack
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       id-token: write
     concurrency:
@@ -101,7 +102,7 @@ jobs:
           test "$archive_integrity" = "$INTEGRITY"
           existing="$RUNNER_TEMP/bond-published.json"
           status=$(curl --silent --show-error --retry 2 --max-time 10 --output "$existing" --write-out '%{http_code}' \
-            "https://registry.npmjs.org/@linanw%2fhomebridge-bond/$VERSION")
+            "https://registry.npmjs.org/@linanw%2fhomebridge-bond/$VERSION?ci=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
           case "$status" in
             404) npm publish "$archive" --ignore-scripts --access public --tag "$DIST_TAG" ;;
             200) test "$(jq -er '.dist.integrity' "$existing")" = "$INTEGRITY" ;;
@@ -115,11 +116,18 @@ jobs:
           const registry = 'https://registry.npmjs.org';
           const pkg = '@linanw%2fhomebridge-bond';
 
+          function readRegistry(url) {
+            return fetch(url, { signal: AbortSignal.timeout(15000) }).catch(() => null);
+          }
+
           (async () => {
-            for (let attempt = 0; attempt < 18; attempt++) {
-              const version = await fetch(`${registry}/${pkg}/${VERSION}`, { signal: AbortSignal.timeout(10000) });
-              const tags = await fetch(`${registry}/-/package/${pkg}/dist-tags`, { signal: AbortSignal.timeout(10000) });
-              if (version.ok && tags.ok) {
+            for (let attempt = 1; attempt <= 40; attempt++) {
+              const query = `?ci=${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}-${attempt}`;
+              const [version, tags] = await Promise.all([
+                readRegistry(`${registry}/${pkg}/${VERSION}${query}`),
+                readRegistry(`${registry}/-/package/${pkg}/dist-tags${query}`),
+              ]);
+              if (version?.ok && tags?.ok) {
                 const record = await version.json();
                 if (record.dist.integrity !== INTEGRITY) {
                   throw new Error('Published archive integrity does not match the tested archive');
