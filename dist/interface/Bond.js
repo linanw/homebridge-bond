@@ -4,12 +4,17 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.BPUPMethod = exports.Bond = void 0;
+const crypto_1 = require("crypto");
+const fs_1 = require("fs");
+const path_1 = require("path");
+const net_1 = require("net");
 const BondApi_1 = require("../BondApi");
 const axios_1 = __importDefault(require("axios"));
 class Bond {
     constructor(platform, config) {
         this.platform = platform;
         this.deviceIds = [];
+        this.deviceListLoaded = false;
         this.accessories = [];
         this.config = config;
         this.api = new BondApi_1.BondApi(platform, config.token, config.ip_address, config.ms_between_actions);
@@ -72,6 +77,7 @@ class Bond {
             .getDeviceIds()
             .then(ids => {
             this.deviceIds = ids;
+            this.deviceListLoaded = true;
         })
             .catch(error => {
             this.platform.log.error(`Error getting device ids: ${error}`);
@@ -97,6 +103,35 @@ class Bond {
     // ID should be unique across multiple bonds in case device's have the same id across bonds.
     uniqueDeviceId(deviceId) {
         return `${this.version.bondid}${deviceId}`;
+    }
+    // This projection is shared with the UI child process. The hub's authenticated
+    // Wi-Fi response also contains local network settings, so persist only IP/MAC.
+    async recordInventory(storage) {
+        var _a;
+        if (!((_a = this.version) === null || _a === void 0 ? void 0 : _a.bondid)) {
+            return;
+        }
+        const dir = (0, path_1.join)(storage, 'bond-device-info');
+        const file = (0, path_1.join)(dir, (0, crypto_1.createHash)('sha256').update(this.config.ip_address).digest('hex') + '.json');
+        const tmp = file + '.' + (0, crypto_1.randomBytes)(8).toString('hex');
+        await fs_1.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+        const cached = await fs_1.promises.readFile(file, 'utf8').then(data => JSON.parse(data)).catch(() => ({}));
+        const previous = cached.id === this.version.bondid ? cached : {};
+        const network = await this.api.getNetworkInfo();
+        const configuredIp = (0, net_1.isIP)(this.config.ip_address) ? this.config.ip_address : '';
+        const record = {
+            id: this.version.bondid,
+            ip: network ? ((0, net_1.isIP)(network.ip) ? network.ip : configuredIp) : previous.ip || configuredIp,
+            mac: network ? network.mac : previous.mac,
+            deviceIds: this.deviceListLoaded ? this.deviceIds : previous.deviceIds || [],
+        };
+        try {
+            await fs_1.promises.writeFile(tmp, JSON.stringify(record), { mode: 0o600 });
+            await fs_1.promises.rename(tmp, file);
+        }
+        finally {
+            await fs_1.promises.unlink(tmp).catch(() => undefined);
+        }
     }
     receivedBPUPPacket(packet) {
         this.accessories.forEach(accessory => {

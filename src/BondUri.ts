@@ -9,6 +9,10 @@ export class BondUri {
     return `http://${this.bondIP}/v2/sys/version`;
   }
 
+  public station(): string {
+    return `http://${this.bondIP}/v2/sys/wifi/sta`;
+  }
+
   public deviceIds(): string {
     return `http://${this.bondIP}/v2/devices`;
   }

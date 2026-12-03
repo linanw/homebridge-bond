@@ -8,6 +8,9 @@ class BondUri {
     version() {
         return `http://${this.bondIP}/v2/sys/version`;
     }
+    station() {
+        return `http://${this.bondIP}/v2/sys/wifi/sta`;
+    }
     deviceIds() {
         return `http://${this.bondIP}/v2/devices`;
     }

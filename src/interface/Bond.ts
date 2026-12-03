@@ -1,3 +1,7 @@
+import { createHash, randomBytes } from 'crypto';
+import { promises as fs } from 'fs';
+import { join } from 'path';
+import { isIP } from 'net';
 import { BondAccessory } from '../platformAccessory';
 import { BondApi } from '../BondApi';
 import { BondConfig } from './config';
@@ -11,6 +15,7 @@ export class Bond {
   public api: BondApi;
   public config: BondConfig;
   public deviceIds: string[] = [];
+  public deviceListLoaded = false;
   public accessories: BondAccessory[] = [];
   public version!: Version;
 
@@ -83,6 +88,7 @@ export class Bond {
       .getDeviceIds()
       .then(ids => {
         this.deviceIds = ids;
+        this.deviceListLoaded = true;
       })
       .catch(error => {
         this.platform.log.error(`Error getting device ids: ${error}`);
@@ -111,6 +117,34 @@ export class Bond {
     return `${this.version.bondid}${deviceId}`;
   }
   
+  // This projection is shared with the UI child process. The hub's authenticated
+  // Wi-Fi response also contains local network settings, so persist only IP/MAC.
+  public async recordInventory(storage: string): Promise<void> {
+    if (!this.version?.bondid) {
+      return;
+    }
+    const dir = join(storage, 'bond-device-info');
+    const file = join(dir, createHash('sha256').update(this.config.ip_address).digest('hex') + '.json');
+    const tmp = file + '.' + randomBytes(8).toString('hex');
+    await fs.mkdir(dir, {recursive: true, mode: 0o700});
+    const cached = await fs.readFile(file, 'utf8').then(data => JSON.parse(data)).catch(() => ({}));
+    const previous = cached.id === this.version.bondid ? cached : {};
+    const network = await this.api.getNetworkInfo();
+    const configuredIp = isIP(this.config.ip_address) ? this.config.ip_address : '';
+    const record = {
+      id: this.version.bondid,
+      ip: network ? (isIP(network.ip) ? network.ip : configuredIp) : previous.ip || configuredIp,
+      mac: network ? network.mac : previous.mac,
+      deviceIds: this.deviceListLoaded ? this.deviceIds : previous.deviceIds || [],
+    };
+    try {
+      await fs.writeFile(tmp, JSON.stringify(record), {mode: 0o600});
+      await fs.rename(tmp, file);
+    } finally {
+      await fs.unlink(tmp).catch(() => undefined);
+    }
+  }
+
   public receivedBPUPPacket(packet: BPUPPacket) {
     this.accessories.forEach(accessory => {
       const device: Device = accessory.accessory.context.device;

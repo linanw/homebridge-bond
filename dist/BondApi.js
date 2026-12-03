@@ -46,6 +46,24 @@ class BondApi {
     getVersion() {
         return this.request(HTTPMethod.GET, this.uri.version());
     }
+    async getNetworkInfo() {
+        // Reading station information is optional. Do not log the raw response,
+        // retry an unsupported endpoint or delay normal accessory discovery.
+        try {
+            const { data } = await axios_1.default.get(this.uri.station(), {
+                headers: { 'BOND-Token': this.bondToken },
+                timeout: 2000,
+                'axios-retry': { retries: 0 },
+            });
+            return {
+                ip: typeof (data === null || data === void 0 ? void 0 : data.ip) === 'string' ? data.ip : '',
+                mac: typeof (data === null || data === void 0 ? void 0 : data.mac) === 'string' && /^[a-f0-9]{12}$/i.test(data.mac) ? data.mac : '',
+            };
+        }
+        catch {
+            return undefined;
+        }
+    }
     getState(id) {
         return this.request(HTTPMethod.GET, this.uri.state(id));
     }

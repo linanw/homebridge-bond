@@ -71,6 +71,7 @@ export class BondPlatform implements DynamicPlatformPlugin {
       this.bonds = bonds;
       this.log(`${this.accessories.length} cached accessories were loaded`);
       this.bonds.forEach(bond => {
+        void bond.recordInventory(this.api.user.storagePath()).catch(() => this.log.debug('Bond device information unavailable'));
         this.getDevices(bond);
         if (this.api.matter) {
           void this.matterBridge.discover(bond).catch(() => this.log.error('Bond Matter discovery failed'));

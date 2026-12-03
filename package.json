@@ -10,7 +10,7 @@
     "dev": "tsc --watch & nodemon dist",
     "build": "rimraf ./dist && tsc -p tsconfig-build.json",
     "prepublishOnly": "npm run lint && npm run build",
-    "test": "mocha -r ts-node/register tests/**/*.spec.ts && node --test tests/*.test.mjs",
+    "test": "mocha -r ts-node/register tests/**/*.spec.ts && node --test tests/*.test.mjs && node --test tests/device-info.test.cjs",
     "coverage": "nyc -r lcov -e .ts -x \"*.spec.ts\" npm run test"
   },
   "keywords": [
@@ -51,6 +51,7 @@
     "typescript": "^5.7.2"
   },
   "dependencies": {
+    "@homebridge/plugin-ui-utils": "1.0.3",
     "axios": "^1.6.0",
     "axios-retry": "^3.1.8",
     "biguint-format": "^1.0.2",
@@ -61,7 +62,8 @@
   "files": [
     "dist",
     "config.schema.json",
-    "lib"
+    "lib",
+    "homebridge-ui"
   ],
   "publishConfig": {
     "access": "public"

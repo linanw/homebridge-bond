@@ -60,6 +60,24 @@ export class BondApi {
     return this.request(HTTPMethod.GET, this.uri.version());
   }
 
+  public async getNetworkInfo(): Promise<{ip: string; mac: string} | undefined> {
+    // Reading station information is optional. Do not log the raw response,
+    // retry an unsupported endpoint or delay normal accessory discovery.
+    try {
+      const {data} = await axios.get(this.uri.station(), {
+        headers: {'BOND-Token': this.bondToken},
+        timeout: 2000,
+        'axios-retry': {retries: 0},
+      });
+      return {
+        ip: typeof data?.ip === 'string' ? data.ip : '',
+        mac: typeof data?.mac === 'string' && /^[a-f0-9]{12}$/i.test(data.mac) ? data.mac : '',
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
   public getState(id: string): Promise<BondState> {
     return this.request(HTTPMethod.GET, this.uri.state(id));
   }
