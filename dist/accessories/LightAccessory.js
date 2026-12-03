@@ -8,7 +8,7 @@ class LightAccessory {
     constructor(platform, accessory, bond) {
         this.platform = platform;
         this.accessory = accessory;
-        this.lightService = new Services_1.LightbulbService(platform, accessory, `${accessory.displayName} Light`);
+        this.lightService = new Services_1.LightbulbService(platform, accessory, accessory.displayName);
         if (platform.config.include_toggle_state) {
             this.toggleLightService = new Services_1.ButtonService(platform, accessory, 'Toggle Light State', 'ToggleState');
         }
@@ -35,14 +35,14 @@ class LightAccessory {
             return;
         }
         Observer_1.Observer.set(this.toggleLightService.on, async (_) => {
-            await bond.api.toggleState(device, 'light')
+            await bond.api.toggleState(device, Device_1.Device.LightField.Light)
                 .then(() => {
                 this.platform.debug(this.accessory, `${device.name} light state toggled`);
             })
                 .catch((error) => {
                 this.platform.error(this.accessory, `Error toggling light state: ${error}`);
             });
-        });
+        }, { resetToFalse: true });
     }
     removeService(serviceName) {
         const service = this.accessory.getService(serviceName);

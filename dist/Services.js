@@ -1,8 +1,56 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.FlameService = exports.WindowCoveringService = exports.ButtonService = exports.SwitchService = exports.LightbulbService = exports.FanService = void 0;
+exports.FlameService = exports.WindowCoveringService = exports.ButtonService = exports.SwitchService = exports.LightbulbService = exports.FanService = exports.ImplicitPowerOn = void 0;
+exports.setDefaultConfiguredName = setDefaultConfiguredName;
 const Device_1 = require("./interface/Device");
 const Observer_1 = require("./Observer");
+// iOS 16+ only shows a service's Name for the accessory's primary service;
+// other services fall back to generic labels ("Switch", "Switch 2", ...)
+// unless ConfiguredName is set.
+//
+// Service names are prefixed with the accessory name (e.g. "Living Room Fan Up
+// Light") because removal code looks services up by that name, but the prefix is
+// redundant in the Home app, which shows these inside the accessory. So the
+// ConfiguredName drops it ("Up Light"). A service named exactly after the
+// accessory keeps the full name.
+//
+// Only set it when empty, or when it still holds the old unshortened default, so a
+// name the user chose in the Home app (persisted in the accessory cache) is kept.
+function setDefaultConfiguredName(platform, accessory, service, name) {
+    const prefix = `${accessory.displayName} `;
+    const shortName = name.startsWith(prefix) && name.length > prefix.length ? name.slice(prefix.length) : name;
+    const configuredName = platform.Characteristic.ConfiguredName;
+    if (!service.testCharacteristic(configuredName)) {
+        service.addOptionalCharacteristic(configuredName);
+    }
+    const characteristic = service.getCharacteristic(configuredName);
+    if (!characteristic.value || characteristic.value === name) {
+        characteristic.updateValue(shortName);
+    }
+}
+// Some Bond actions (SetFlame, SetSpeed) turn the device on by themselves.
+// HomeKit often sends On together with the level (dragging a slider up from off),
+// and HAP runs both write handlers concurrently. Following the level write with a
+// separate "turn on" is redundant at best, and on devices whose "on" command is
+// really an RF toggle it switches the device straight back off. The power handler
+// calls wasJustTurnedOn() to skip its own command in that case.
+class ImplicitPowerOn {
+    constructor() {
+        this.lastWriteAt = 0;
+    }
+    markLevelWrite() {
+        this.lastWriteAt = Date.now();
+    }
+    async wasJustTurnedOn() {
+        await new Promise(resolve => setTimeout(resolve, ImplicitPowerOn.settleMs));
+        return Date.now() - this.lastWriteAt < ImplicitPowerOn.windowMs;
+    }
+}
+exports.ImplicitPowerOn = ImplicitPowerOn;
+// How long to wait for a concurrent level write from the same HomeKit request,
+// and how recent a level write must be to count.
+ImplicitPowerOn.settleMs = 100;
+ImplicitPowerOn.windowMs = 1000;
 class FanService {
     constructor(platform, accessory) {
         let service = accessory.getService(platform.Service.Fan);
@@ -30,6 +78,7 @@ class LightbulbService {
         if (service === undefined) {
             service = accessory.addService(platform.Service.Lightbulb, name, subType);
         }
+        setDefaultConfiguredName(platform, accessory, service, name);
         this.on = service.getCharacteristic(platform.Characteristic.On);
         const brightness = service.getCharacteristic(platform.Characteristic.Brightness);
         if (Device_1.Device.LThasBrightness(device)) {
@@ -62,18 +111,15 @@ class LightbulbService {
     }
     observeLight(platform, bond, device, accessory) {
         Observer_1.Observer.set(this.on, async (value) => {
-            let promise;
             const subtype = this.subType;
+            let field = Device_1.Device.LightField.Light;
             if (subtype === 'UpLight') {
-                promise = bond.api.toggleUpLight(device);
+                field = Device_1.Device.LightField.UpLight;
             }
             else if (subtype === 'DownLight') {
-                promise = bond.api.toggleDownLight(device);
+                field = Device_1.Device.LightField.DownLight;
             }
-            else {
-                promise = bond.api.toggleLight(device);
-            }
-            await promise
+            await bond.api.setLight(device, field, value)
                 .then(() => {
                 platform.debug(accessory, `Set light power: ${value}`);
             })
@@ -114,6 +160,7 @@ class SwitchService {
         if (service.subtype === undefined) {
             service.subtype = subType;
         }
+        setDefaultConfiguredName(platform, accessory, service, name);
         this.on = service.getCharacteristic(platform.Characteristic.On);
         this.subType = subType;
     }
@@ -132,14 +179,9 @@ class ButtonService {
         if (service.subtype === undefined) {
             service.subtype = subType;
         }
+        setDefaultConfiguredName(platform, accessory, service, name);
         this.on = service.getCharacteristic(platform.Characteristic.On);
         this.on.setValue(false);
-        this.on.on('set', () => {
-            const timer = setInterval(() => {
-                this.on.updateValue(false);
-                clearInterval(timer);
-            }, 500);
-        });
         this.subType = subType;
     }
 }
@@ -158,6 +200,7 @@ class WindowCoveringService {
 exports.WindowCoveringService = WindowCoveringService;
 class FlameService {
     constructor(platform, accessory, name, subType) {
+        this.flameWrites = new ImplicitPowerOn();
         const device = accessory.context.device;
         let service;
         // If the device has a flame, treat it as a Lightbulb
@@ -182,10 +225,14 @@ class FlameService {
                 service = accessory.addService(platform.Service.Switch, name, subType);
             }
         }
+        setDefaultConfiguredName(platform, accessory, service, name);
         this.on = service.getCharacteristic(platform.Characteristic.On);
     }
     updateState(state) {
-        if (this.flame && state.flame) {
+        if (state.power !== undefined) {
+            this.on.updateValue(state.power === 1);
+        }
+        if (this.flame && state.flame !== undefined) {
             this.flame.updateValue(state.flame);
         }
     }
@@ -196,7 +243,19 @@ class FlameService {
     }
     observePower(platform, bond, device, accessory) {
         Observer_1.Observer.set(this.on, async (value) => {
-            await bond.api.togglePower(device)
+            // Prefer explicit TurnOn/TurnOff. TogglePower flips whatever the fireplace is
+            // actually doing, so it inverts the controls once Bond's state drifts.
+            let promise;
+            if (Device_1.Device.hasOffOn(device)) {
+                promise = bond.api.setPower(device, value);
+            }
+            else if (value === true && this.flame) {
+                promise = this.turnOnWithFlame(bond, device);
+            }
+            else {
+                promise = bond.api.togglePower(device);
+            }
+            await promise
                 .then(() => {
                 platform.debug(accessory, `Set flame power: ${value}`);
             })
@@ -215,6 +274,7 @@ class FlameService {
                 // Ignore and return.
                 return;
             }
+            this.flameWrites.markLevelWrite();
             await bond.api.setFlame(device, value)
                 .then(() => {
                 platform.debug(accessory, `Set flame brightness: ${value}`);
@@ -224,5 +284,18 @@ class FlameService {
             });
         });
     }
+    // For toggle-only fireplaces, turn on with SetFlame instead of TogglePower.
+    // SetFlame always powers the fireplace on, so it can't flip it back off.
+    async turnOnWithFlame(bond, device) {
+        var _a, _b;
+        if (await this.flameWrites.wasJustTurnedOn()) {
+            return;
+        }
+        const lastFlame = Number((_b = (_a = this.flame) === null || _a === void 0 ? void 0 : _a.value) !== null && _b !== void 0 ? _b : 0);
+        const flame = lastFlame > 0 ? lastFlame : FlameService.defaultFlame;
+        await bond.api.setFlame(device, flame);
+    }
 }
 exports.FlameService = FlameService;
+// Flame level used to turn on when the last known level is 0 / unknown.
+FlameService.defaultFlame = 50;

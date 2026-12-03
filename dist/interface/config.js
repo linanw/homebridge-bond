@@ -31,6 +31,27 @@ var BondPlatformConfig;
 // eslint-disable-next-line @typescript-eslint/no-namespace
 var BondConfig;
 (function (BondConfig) {
+    function isValidBondHost(ipAddress) {
+        if (ipAddress.trim() !== ipAddress || ipAddress.length === 0) {
+            return false;
+        }
+        if (/[/?#\\]/.test(ipAddress)) {
+            return false;
+        }
+        try {
+            const parsed = new URL(`http://${ipAddress}`);
+            if (parsed.pathname !== '/' || parsed.search.length > 0 || parsed.hash.length > 0) {
+                return false;
+            }
+            if (parsed.username.length > 0 || parsed.password.length > 0) {
+                return false;
+            }
+            return parsed.hostname.length > 0;
+        }
+        catch (_error) {
+            return false;
+        }
+    }
     function isValid(platform, config) {
         function evaluate(type, key, value) {
             if (value === undefined) {
@@ -43,7 +64,11 @@ var BondConfig;
             }
             return true;
         }
-        const validIP = evaluate('string', 'ip_address', config.ip_address);
+        const validIPType = evaluate('string', 'ip_address', config.ip_address);
+        const validIP = validIPType && isValidBondHost(config.ip_address);
+        if (validIPType && !validIP) {
+            platform.log.error(`BondConfig ip_address has invalid value: ${config.ip_address}. Expected host or IP with optional port only.`);
+        }
         const validToken = evaluate('string', 'token', config.token);
         let validHideDeviceIds = true;
         if (config.hide_device_ids !== undefined) {
@@ -57,7 +82,11 @@ var BondConfig;
         }
         const validSpaceOutActions = config.ms_between_actions === undefined ||
             (typeof (config.ms_between_actions) === 'number' && Number.isInteger(config.ms_between_actions) && config.ms_between_actions > 0);
-        return validIP && validToken && validHideDeviceIds && validSpaceOutActions;
+        const validMaxConcurrentRequests = config.max_concurrent_requests === undefined ||
+            (typeof (config.max_concurrent_requests) === 'number'
+                && Number.isInteger(config.max_concurrent_requests)
+                && config.max_concurrent_requests > 0);
+        return validIP && validToken && validHideDeviceIds && validSpaceOutActions && validMaxConcurrentRequests;
     }
     BondConfig.isValid = isValid;
 })(BondConfig || (exports.BondConfig = BondConfig = {}));

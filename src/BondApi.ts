@@ -19,21 +19,33 @@ enum HTTPMethod {
 }
 
 const flakeIdGen = new FlakeId();
+const DEFAULT_MAX_CONCURRENT_REQUESTS = 5;
 
 export class BondApi {
   private bondToken: string;
   private uri: BondUri;
   private ms_between_actions?: number;
   private nextAction: Promise<void> = Promise.resolve();
+  private maxConcurrentRequests: number;
+  private activeRequests = 0;
+  private pendingRequests: Array<() => void> = [];
+
+  private formatAxiosError(error: AxiosError): string {
+    const status = error.response?.status;
+    const code = error.code ?? '';
+    return `[status] ${status ?? 'N/A'} [code] ${code}`;
+  }
 
   constructor(
     private readonly platform: BondPlatform,
     bondToken: string,
     ipAddress: string,
-    ms_between_actions?: number) {
+    ms_between_actions?: number,
+    max_concurrent_requests = DEFAULT_MAX_CONCURRENT_REQUESTS) {
     this.bondToken = bondToken;
     this.uri = new BondUri(ipAddress);
     this.ms_between_actions = ms_between_actions;
+    this.maxConcurrentRequests = max_concurrent_requests;
 
     axiosRetry(axios, {
       retries: 10,
@@ -84,12 +96,12 @@ export class BondApi {
 
   public getDeviceIds(): Promise<string[]> {
     const req = this.request(HTTPMethod.GET, this.uri.deviceIds());
-    return req.then(json =>
-      Object.keys(json).filter(x => {
-        // Ignore anything that is an empty string or starts with underscores
-        return x.length > 0 && !/^_+/.test(x);
-      }),
-    );
+    return req.then(json => {
+      if (typeof json !== 'object' || !json || Array.isArray(json) || typeof json.error === 'string') {
+        throw new Error('Invalid Bond inventory');
+      }
+      return Object.keys(json).filter(key => key.length > 0 && !key.startsWith('_'));
+    });
   }
 
   public getDevices(ids: string[]): Promise<Device[]> {
@@ -190,6 +202,12 @@ export class BondApi {
     return this.action(device, Action.TurnLightOff);
   }
 
+  // Turns a light on/off with its explicit action when the device has one,
+  // falling back to the toggle action otherwise.
+  public setLight(device: Device, field: Device.LightField, on: CharacteristicValue): Promise<void> {
+    return this.action(device, Device.lightPowerAction(device, field, on as boolean));
+  }
+
   public toggleFan(device: Device, on: CharacteristicValue): Promise<void> {
     const action = on as boolean ? Action.TurnOn : Action.TurnOff;
     return this.action(device, action);
@@ -203,8 +221,31 @@ export class BondApi {
     return this.action(device, Action.TogglePower);
   }
 
+  // Sends an explicit TurnOn/TurnOff so the result doesn't depend on Bond's
+  // (possibly stale) idea of the current power state.
+  public setPower(device: Device, on: CharacteristicValue): Promise<void> {
+    const action = on as boolean ? Action.TurnOn : Action.TurnOff;
+    return this.action(device, action);
+  }
+
+  public increaseFlame(device: Device): Promise<void> {
+    return this.action(device, Action.IncreaseFlame, { argument: 1 });
+  }
+
+  public decreaseFlame(device: Device): Promise<void> {
+    return this.action(device, Action.DecreaseFlame, { argument: 1 });
+  }
+
   public toggleOpen(device: Device): Promise<void> {
     return this.action(device, Action.ToggleOpen);
+  }
+
+  public open(device: Device): Promise<void> {
+    return this.action(device, Action.Open);
+  }
+
+  public close(device: Device): Promise<void> {
+    return this.action(device, Action.Close);
   }
 
   public preset(device: Device): Promise<void> {
@@ -216,7 +257,7 @@ export class BondApi {
   }
 
   public setPosition(device: Device, position: number): Promise<void> {
-    return this.request(HTTPMethod.PUT, this.uri.action(device.id, Action.SetPosition), { argument: position });
+    return this.action(device, Action.SetPosition, { argument: position });
   }
 
   public setFanSpeed(device: Device, speed: CharacteristicValue): Promise<void> {
@@ -241,7 +282,7 @@ export class BondApi {
   public toggleState(device: Device, property: string): Promise<void> {
     return this.getState(device.id)
       .then(state => {
-        if(property !== 'open' && property !== 'power' && property !== 'light' ) {
+        if(property !== 'open' && property !== 'power' && property !== 'light' && property !== 'up_light' && property !== 'down_light') {
           throw Error(`This device does not have ${property} in it's Bond state`);
         }
         if (state[property] !== undefined) {
@@ -268,12 +309,12 @@ export class BondApi {
 
   private getCommandIds(id: string): Promise<string[]> {
     const req = this.request(HTTPMethod.GET, this.uri.commands(id));
-    return req.then(json =>
-      Object.keys(json).filter(x => {
-        // Ignore anything that is an empty string or starts with underscores
-        return x.length > 0 && !/^_+/.test(x);
-      }),
-    );
+    return req.then(json => {
+      if (typeof json !== 'object' || !json || Array.isArray(json) || typeof json.error === 'string') {
+        throw new Error('Invalid Bond inventory');
+      }
+      return Object.keys(json).filter(key => key.length > 0 && !key.startsWith('_'));
+    });
   }
 
   private getCommand(deviceId: string, commandId: string): Promise<Command> {
@@ -287,6 +328,28 @@ export class BondApi {
   }
 
   // Helpers
+
+  private acquireRequestSlot(): Promise<void> {
+    if (this.activeRequests < this.maxConcurrentRequests) {
+      this.activeRequests++;
+      return Promise.resolve();
+    }
+
+    return new Promise(resolve => {
+      this.pendingRequests.push(() => {
+        this.activeRequests++;
+        resolve();
+      });
+    });
+  }
+
+  private releaseRequestSlot(): void {
+    this.activeRequests--;
+    const next = this.pendingRequests.shift();
+    if (next) {
+      next();
+    }
+  }
 
   ping(): Promise<any> {
     const uuid = intformat(flakeIdGen.next(), 'hex', { prefix: '18', padstr: '0', size: 16 }); // avoid duplicate action
@@ -313,16 +376,17 @@ export class BondApi {
       this.platform.log.debug(`Request (${bondUuid}) [${method} ${uri}]`);
     }
 
-    return axios({
-      method,
-      url: uri,
-      headers: {
-        'BOND-Token': this.bondToken,
-        'Bond-UUID': bondUuid,
-      },
-      data: body,
-      timeout: 10000,
-    })
+    return this.acquireRequestSlot()
+      .then(() => axios({
+        method,
+        url: uri,
+        headers: {
+          'BOND-Token': this.bondToken,
+          'Bond-UUID': bondUuid,
+        },
+        data: body,
+        timeout: 10000,
+      }))
       .then(response => {
         this.platform.log.debug(`Response (${bondUuid}) [${method} ${uri}] - ${JSON.stringify(response.data)}`);
         return response.data;
@@ -330,10 +394,18 @@ export class BondApi {
       .catch((error: Error | AxiosError) => {
         const status = axios.isAxiosError(error) ? error.response?.status : undefined;
         const message = status ? `Bond returned HTTP ${status}` : 'Bond request failed';
-        this.platform.log.error(message);
+        if (status === 401) {
+          this.platform.log.error('Unauthorized. Check the token configured for the Bond bridge.');
+        } else {
+          const detail = axios.isAxiosError(error) ? this.formatAxiosError(error) : message;
+          this.platform.log.error(`A request error occurred: ${detail}`);
+        }
         if (method !== HTTPMethod.GET) {
           throw new Error(message);
         }
+      })
+      .finally(() => {
+        this.releaseRequestSlot();
       });
   }
 }

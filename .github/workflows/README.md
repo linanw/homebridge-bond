@@ -11,7 +11,7 @@ This directory contains automated workflows for the homebridge-bond project.
   - Runs linting
   - Builds the project
   - Runs tests
-  - Tests across multiple Node.js versions (18.x, 20.x, 22.x)
+  - Tests across multiple Node.js versions (20.x, 22.x, 24.x, 26.x)
 
 ### 2. Version Bump (`version-bump.yml`)
 - **Trigger:** Manual (workflow_dispatch)
@@ -44,9 +44,9 @@ git push origin refs/tags/v<version>
 ```
 
 GitHub Actions uses Node 24 to lint, build and run the tests, then packs,
-inspects and tests the installable tarball. After publishing the same tarball,
-the workflow checks its integrity and dist-tag in the public npm registry and
-creates a GitHub release. Prereleases such as `3.3.2-beta.3` go to `beta`.
+inspects and tests the installable tarball. The GitHub release receives the verified
+archive independently of npm. After publishing the same tarball to npm, the
+workflow checks its integrity and public dist-tag. Prereleases such as `3.3.2-beta.3` go to `beta`.
 Stable versions go to `latest`.
 
 To run the build and tarball checks without publishing, select the `matter`

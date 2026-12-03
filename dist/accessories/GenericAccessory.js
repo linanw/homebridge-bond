@@ -54,7 +54,7 @@ class GenericAccessory {
                 .catch((error) => {
                 this.platform.error(this.accessory, `Error toggling power state: ${error}`);
             });
-        });
+        }, { resetToFalse: true });
     }
     removeService(serviceName) {
         const service = this.accessory.getService(serviceName);

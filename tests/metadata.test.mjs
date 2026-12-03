@@ -1,10 +1,10 @@
 import {strict as assert} from 'node:assert';
 import {test} from 'node:test';
-import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {BondMetadata} from '../lib/metadata.mjs';
+import {BondMetadata, retireMetadata} from '../lib/metadata.mjs';
 
 const identity='bridge1234';
 function fixture(t) {
@@ -44,10 +44,42 @@ test('Apple confirms only after matching accessory, operation and actual HomeKit
   const op=request({name:'Kitchen fan',roomKey:key});
   await meta.accept('fabric',op); await meta.reconcile();
   assert.equal(meta.projection().state.appleStatus,1);
-  const receipt={id:op.requestKey,identity,home:binding.home,accessory:randomUUID(),name:op.name,room:binding.rooms[key]};
+  const job=JSON.parse(readFileSync(join(dir,'request.json')));
+  assert.notEqual(job.id,op.requestKey);
+  const receipt={id:job.id,identity,home:binding.home,accessory:randomUUID(),name:op.name,room:binding.rooms[key]};
   writeFileSync(join(dir,'receipt.json'),JSON.stringify(receipt)); await meta.reconcile();
   assert.equal(meta.projection().state.appleStatus,1);
   receipt.accessory=binding.accessory;receipt.room=randomUUID();
   writeFileSync(join(dir,'receipt.json'),JSON.stringify(receipt));await meta.reconcile();
   assert.equal(meta.projection().state.appleStatus,5);
+});
+
+test('an unconfirmed write retries after restart and preserves actual source fields', async t=>{
+  const {meta,request,options,row,dir}=fixture(t);
+  options.write=async () => {};
+  await meta.accept('fabric',request({name:'New name'}));
+  await meta.reconcile();
+  assert.equal(meta.projection().state.sourceStatus,1);
+  const restored=new BondMetadata(options);
+  options.write=async patch=>Object.assign(row,patch);
+  await restored.reconcile();
+  assert.equal(restored.projection().state.sourceStatus,2);
+  assert.equal(JSON.parse(readFileSync(join(dir,'inventory.json'))).name,'New name');
+});
+test('authoritative removal clears exchange jobs and retires the durable operation', async t=>{
+  const {meta,request,options,dir}=fixture(t);
+  await meta.accept('fabric',request({name:'Pending'}));
+  const last=meta.projection().state.version;
+  for(const name of ['binding','receipt','request','display-request','display-receipt']) {
+    writeFileSync(join(dir,name+'.json'),'{}');
+  }
+  retireMetadata(options.directory,identity);
+  for(const name of ['inventory','binding','receipt','request','display-request','display-receipt']) {
+    assert.ok(!existsSync(join(dir,name+'.json')));
+  }
+  const record=JSON.parse(readFileSync(join(options.directory,'bond-metadata',identity+'.json')));
+  assert.equal(record.state.sourceStatus,4);
+  assert.notEqual(record.state.version,last);
+  assert.equal(record.work,null);
+  assert.equal(record.history.length,1);
 });

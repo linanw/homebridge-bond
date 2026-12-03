@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { matterLabel } from './matterLabel';
 import loadMetadata = require('../lib/load.cjs');
 import type { MatterAccessory, MatterAPI } from 'homebridge';
@@ -95,15 +96,17 @@ export function endpoints(api: MatterAPI, d: Device, initial: BondState, send: S
     binary('power', '', '', false);
   } else if (d.type === DeviceType.Light) {
     binary('light', '', 'Light', true);
-  } else if (d.type === DeviceType.Shades && has('Open') && has('Close') && has('Stop')) {
+  } else if (d.type === DeviceType.Shades && has('Open') && has('Close') && (has('Stop') || has('Hold'))) {
     const positional = has('SetPosition');
     const server = api.deviceRequirements.WindowCovering.WindowCoveringServer;
     const type = api.deviceTypes.WindowCovering.with(positional ? server.with('Lift', 'PositionAwareLift') : server.with('Lift'));
     add('shade', '', type, s => {
       const pos = s.position === undefined ? undefined : Device.MSisAwning(d) ? 100 - s.position : s.position;
-      return { windowCovering: { type: 0, ...(positional && pos !== undefined ?
-        { currentPositionLiftPercent100ths: pos * 100, targetPositionLiftPercent100ths: pos * 100 } : {}) } };
-    }, { windowCovering: { upOrOpen: () => send('Open'), downOrClose: () => send('Close'), stopMotion: () => send('Stop'),
+      const positions = positional && pos !== undefined ?
+        { currentPositionLiftPercent100ths: pos * 100, targetPositionLiftPercent100ths: pos * 100 } : {};
+      return { windowCovering: { type: 0, configStatus: { operational: true, liftPositionAware: positional }, ...positions } };
+    }, { windowCovering: { upOrOpen: () => send('Open'), downOrClose: () => send('Close'),
+      stopMotion: () => send(has('Stop') ? 'Stop' : 'Hold'),
       ...(positional ? { goToLiftPercentage: async ({ liftPercent100thsValue }: { liftPercent100thsValue: number }) => {
         const pos = Math.round(liftPercent100thsValue / 100);
         await send('SetPosition', Device.MSisAwning(d) ? 100 - pos : pos);
@@ -133,6 +136,7 @@ export class BondMatter {
     const ids = (await bond.api.getDeviceIds()).filter(id => !bond.config.hide_device_ids?.includes(id));
     const devices = await bond.api.getDevices(ids);
     const keep = new Set<string>();
+    const currentDevices = new Set(devices.map(d => bond.uniqueDeviceId(d.id)));
     for (const d of devices) {
       d.bondId = bond.version.bondid;
       d.uniqueId = bond.uniqueDeviceId(d.id);
@@ -152,13 +156,18 @@ export class BondMatter {
       // One HAP accessory and one Bond metadata record can back several Matter
       // controls. Expose the editor on the primary endpoint only.
       const primary = list[0].accessory;
+      primary.context.metadataIdentity = d.uniqueId;
       const {attachFanControl, attachMetadata, preserveBridgedIdentity} = await loadMetadata();
       for (const {accessory} of list) {
         attachFanControl(accessory);
         // Composed endpoints can be rebuilt when reattached to the restored
         // cache. Carry over the previous bridged identity through the rebuild.
         const restored = await api.getAccessoryState(accessory.UUID, 'bridgedDeviceBasicInformation');
-        preserveBridgedIdentity(accessory, restored?.uniqueId);
+        const previous = this.cached.get(accessory.UUID)?.context.bridgedUniqueId ?? restored?.uniqueId;
+        const uniqueId = typeof previous === 'string' && previous.length && Buffer.byteLength(previous) <= 32 ? previous :
+          createHash('sha256').update('bond/' + accessory.serialNumber).digest('hex').slice(0,32);
+        accessory.context.bridgedUniqueId = uniqueId;
+        preserveBridgedIdentity(accessory, uniqueId);
       }
       const metadata = await attachMetadata(primary, {
         directory: this.platform.api.user.storagePath(), identity: d.uniqueId,
@@ -171,8 +180,11 @@ export class BondMatter {
         warn: () => this.platform.log.warn('Bond metadata refresh failed for %s', d.uniqueId),
       });
       await api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, list.map(e => e.accessory));
-      await metadata.start();
-      this.platform.api.on('shutdown', () => metadata.stop());
+      let closed = false;
+      this.platform.api.on('shutdown', () => {
+        closed = true;
+        metadata.stop();
+      });
       let serial = Promise.resolve();
       const publishState = (patch: BondState) => {
         state = { ...state, ...patch };
@@ -186,10 +198,26 @@ export class BondMatter {
         }).catch(() => this.platform.log.warn('Could not sync a Bond Matter state update'));
       };
       this.listeners.set(d.uniqueId, publishState);
-      if (primary.clusters?.fanControl) {
-        // Homebridge restores cached cluster values during registration.
-        publishState(state);
+      // Registration resolves before the composed endpoint is attached. A generic
+      // restored endpoint cannot receive metadata, and cached state can be stale.
+      const deadline = Date.now() + 10000;
+      while (!closed) {
+        const cluster = await api.getAccessoryState(primary.UUID, 'matterDeskPluginMetadata') as {state?: {identity?: string}}|undefined;
+        const identities = await Promise.all(list.map(async ({accessory}) =>
+          (await api.getAccessoryState(accessory.UUID, 'bridgedDeviceBasicInformation'))?.uniqueId === accessory.context.bridgedUniqueId));
+        if (cluster?.state?.identity === d.uniqueId && identities.every(Boolean)) {
+          break;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error('Timed out attaching Bond Matter endpoints');
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
       }
+      if (closed) {
+        return;
+      }
+      await metadata.start();
+      publishState(state);
       for (const e of list) {
         keep.add(e.accessory.UUID);
       }
@@ -197,6 +225,20 @@ export class BondMatter {
     const stale = [...this.cached.values()].filter(a => a.context.bondId === bond.version.bondid && !keep.has(a.UUID));
     if (stale.length) {
       await api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, stale);
+      const {retireMetadata} = await loadMetadata();
+      const removed = new Set<string>();
+      const legacySerial = /^([a-zA-Z0-9_-]+)-(?:fan|shade|power|light|up_light|down_light)$/;
+      for (const accessory of stale) {
+        // Earlier versions retained the same source identity in the serial number.
+        const identity = accessory.context.metadataIdentity ?? accessory.serialNumber?.match(legacySerial)?.[1];
+        if (typeof identity === 'string' && !currentDevices.has(identity)) {
+          removed.add(identity);
+        }
+        this.cached.delete(accessory.UUID);
+      }
+      for (const identity of removed) {
+        retireMetadata(this.platform.api.user.storagePath(), identity);
+      }
     }
     this.platform.log.info('Registered %d Bond Matter endpoints', keep.size);
   }

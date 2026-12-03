@@ -36,6 +36,14 @@ describe('Bond Matter', () => {
     assert.equal(handlers.goToLiftPercentage, undefined);
     assert.deepEqual(calls, [['Close',undefined],['Stop',undefined]]);
   });
+  it('maps a discrete Somfy Hold to StopMotion without inventing a position', async () => {
+    const { list, calls } = fixture(DeviceType.Shades,['Open','Close','Hold','Preset']);
+    const cover = list[0].accessory;
+    assert.equal(cover.clusters?.windowCovering?.configStatus?.liftPositionAware,false);
+    assert.equal(cover.handlers?.windowCovering?.goToLiftPercentage,undefined);
+    await cover.handlers?.windowCovering?.stopMotion?.({});
+    assert.deepEqual(calls,[['Hold',undefined]]);
+  });
   it('exposes absolute power commands and excludes toggle-only devices', async () => {
     assert.equal(fixture(DeviceType.Generic,['TogglePower']).list.length, 0);
     const { list, calls } = fixture(DeviceType.Generic,['TurnOn','TurnOff']);

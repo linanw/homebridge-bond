@@ -7,22 +7,26 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [18.x, 20.x, 22.x]
+        node-version: [20.x, 22.x, 24.x, 26.x]
         os: [ubuntu-latest]
 
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v2
-      - name: Use Node.js ${{ matrix.node-version }} 
-        uses: actions/setup-node@v1
+      - uses: actions/checkout@v6
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node-version }}
-      - name: npm install, lint, build and test
+      - name: npm ci, lint, build and test
         run: |
-          npm install
+          npm ci
           npm run lint
           npm run build
-          npm run test
+          if [[ "${{ matrix.node-version }}" == "20.x" ]]; then
+            npm run test:unit
+          else
+            npm test
+          fi
         env:
           CI: true

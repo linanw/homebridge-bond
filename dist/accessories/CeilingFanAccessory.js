@@ -6,6 +6,8 @@ const Services_1 = require("../Services");
 const Observer_1 = require("../Observer");
 class CeilingFanAccessory {
     constructor(platform, accessory, bond) {
+        var _a;
+        this.speedWrites = new Services_1.ImplicitPowerOn();
         const config = platform.config;
         this.platform = platform;
         this.accessory = accessory;
@@ -21,7 +23,7 @@ class CeilingFanAccessory {
             this.maxValue = this.values.length;
         }
         this.fanService = new Services_1.FanService(platform, accessory);
-        if (device.properties.max_speed === undefined) {
+        if (((_a = device.properties) === null || _a === void 0 ? void 0 : _a.max_speed) === undefined) {
             if (Device_1.Device.canIncreaseDecreaseSpeed(device)) {
                 this.increaseSpeedService = new Services_1.ButtonService(platform, accessory, `${accessory.displayName} Increase Speed`, 'IncreaseSpeed');
                 this.decreaseSpeedService = new Services_1.ButtonService(platform, accessory, `${accessory.displayName} Decrease Speed`, 'DecreaseSpeed');
@@ -151,6 +153,12 @@ class CeilingFanAccessory {
             return;
         }
         Observer_1.Observer.set(this.fanService.on, async (value) => {
+            // SetSpeed already turns the fan on; a following TurnOn is redundant, and on
+            // fans whose TurnOn is an RF toggle it switches the fan straight back off (#255).
+            if (value === true && this.fanService.rotationSpeed && await this.speedWrites.wasJustTurnedOn()) {
+                this.platform.debug(this.accessory, 'Skipping TurnOn: SetSpeed already turned the fan on');
+                return;
+            }
             await bond.api.toggleFan(device, value)
                 .then(() => {
                 this.platform.debug(this.accessory, `Set fan power: ${value}`);
@@ -176,6 +184,7 @@ class CeilingFanAccessory {
             }
             const index = step / this.minStep - 1;
             const speed = this.values[index];
+            this.speedWrites.markLevelWrite();
             await bond.api.setFanSpeed(device, speed)
                 .then(() => {
                 this.platform.debug(this.accessory, `Set fan speed: ${speed}`);
@@ -211,7 +220,7 @@ class CeilingFanAccessory {
                 .catch((error) => {
                 this.platform.error(this.accessory, `Error increasing fan speed: ${error}`);
             });
-        });
+        }, { resetToFalse: true });
     }
     observeFanDecreaseSpeed(bond, device) {
         if (!this.decreaseSpeedService) {
@@ -225,7 +234,7 @@ class CeilingFanAccessory {
                 .catch((error) => {
                 this.platform.error(this.accessory, `Error decreasing fan speed: ${error}`);
             });
-        });
+        }, { resetToFalse: true });
     }
     observeLightToggle(bond, device, service) {
         if (!service) {
@@ -234,14 +243,14 @@ class CeilingFanAccessory {
         Observer_1.Observer.set(service.on, async (_) => {
             let promise;
             const subtype = service.subType;
-            if (subtype === 'UpLight') {
-                promise = bond.api.toggleState(device, 'up_light');
+            if (subtype === 'UpLight' || subtype === 'ToggleUpLight') {
+                promise = bond.api.toggleState(device, Device_1.Device.LightField.UpLight);
             }
-            else if (subtype === 'DownLight') {
-                promise = bond.api.toggleState(device, 'down_light');
+            else if (subtype === 'DownLight' || subtype === 'ToggleDownLight') {
+                promise = bond.api.toggleState(device, Device_1.Device.LightField.DownLight);
             }
             else {
-                promise = bond.api.toggleState(device, 'light');
+                promise = bond.api.toggleState(device, Device_1.Device.LightField.Light);
             }
             await promise
                 .then(() => {
@@ -250,7 +259,7 @@ class CeilingFanAccessory {
                 .catch((error) => {
                 this.platform.error(this.accessory, `Error toggling light state: ${error}`);
             });
-        });
+        }, { resetToFalse: true });
     }
     observeLightDimmer(bond, device, service) {
         if (!service) {

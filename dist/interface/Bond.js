@@ -11,13 +11,21 @@ const net_1 = require("net");
 const BondApi_1 = require("../BondApi");
 const axios_1 = __importDefault(require("axios"));
 class Bond {
+    formatAxiosError(error) {
+        var _a, _b, _c, _d;
+        const status = (_a = error.response) === null || _a === void 0 ? void 0 : _a.status;
+        const statusText = (_b = error.response) === null || _b === void 0 ? void 0 : _b.statusText;
+        const code = (_c = error.code) !== null && _c !== void 0 ? _c : '';
+        const message = (_d = error.message) !== null && _d !== void 0 ? _d : 'Unknown axios error';
+        return `[status] ${status !== null && status !== void 0 ? status : 'N/A'} [statusText] ${statusText !== null && statusText !== void 0 ? statusText : 'N/A'} [code] ${code} [message] ${message}`;
+    }
     constructor(platform, config) {
         this.platform = platform;
         this.deviceIds = [];
         this.deviceListLoaded = false;
         this.accessories = [];
         this.config = config;
-        this.api = new BondApi_1.BondApi(platform, config.token, config.ip_address, config.ms_between_actions);
+        this.api = new BondApi_1.BondApi(platform, config.token, config.ip_address, config.ms_between_actions, config.max_concurrent_requests);
     }
     // Helper to sanitze the config object into bond objects
     static objects(platform) {
@@ -44,7 +52,7 @@ class Bond {
             return bond;
         })
             .catch((error) => {
-            var _a;
+            var _a, _b;
             if (axios_1.default.isAxiosError(error) && error.response) {
                 const response = error.response;
                 switch (response.status) {
@@ -52,14 +60,14 @@ class Bond {
                         this.platform.log.error('Unauthorized. Please check the `token` in your config to see if it is correct.');
                         return;
                     default:
-                        this.platform.log.error(`A request error occurred: [status] ${response.status} [statusText] ${response.statusText}`);
+                        this.platform.log.error(`A request error occurred: ${this.formatAxiosError(error)}`);
                 }
             }
             else if (error.code === 'ECONNABORTED') {
                 this.platform.log.error(`Unable to find Bond for IP Address: ${bond.config.ip_address}. Skipping this Bond.`);
             }
             else {
-                this.platform.log.error(`A request error occurred: ${JSON.stringify(error)} [code] ${(_a = error.code) !== null && _a !== void 0 ? _a : ''}`);
+                this.platform.log.error(`A request error occurred: [code] ${(_a = error.code) !== null && _a !== void 0 ? _a : ''} [message] ${(_b = error.message) !== null && _b !== void 0 ? _b : 'Unknown error'}`);
             }
         });
     }
